@@ -7,12 +7,6 @@ from fastapi.testclient import TestClient
 from dts.main import create_app
 
 
-@pytest.fixture
-def client():
-    with TestClient(create_app()) as client:
-        yield client
-
-
 @pytest.mark.parametrize("format_name", ["challenge", "opslevel"])
 def test_round_trip(client, deploy, ops, format_name):
     payload = ops if format_name == "opslevel" else deploy

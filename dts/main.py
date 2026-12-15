@@ -3,14 +3,15 @@ import json
 import logging
 from contextlib import asynccontextmanager
 from time import perf_counter
+from typing import Annotated
 from uuid import UUID, uuid4
 
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException
 
-from .models import Created, Webhook
+from .models import Created, DeployPage, ListQuery, Webhook
 from .store import Conflict, Store
 
 logger = logging.getLogger("uvicorn.error.dts")
@@ -38,11 +39,14 @@ async def validation_error(request: Request, exc: RequestValidationError):
         if issue["type"] == "json_invalid":
             return error(400, "MALFORMED_JSON", "Malformed JSON")
         source, *fields = issue["loc"]
-        if fields and fields[0] in ("challenge", "opslevel"):
+        if source == "body" and fields and fields[0] in ("challenge", "opslevel"):
             fields.pop(0)
         field = ".".join(map(str, fields)) or source
         details.append({"field": field, "message": issue["msg"].removeprefix("Value error, ")})
-    message = "Invalid deploy ID" if request.method == "GET" else "Invalid deployment payload"
+    message = {
+        "path": "Invalid deploy ID",
+        "query": "Invalid query parameters",
+    }.get(exc.errors()[0]["loc"][0], "Invalid deployment payload")
     return error(422, "VALIDATION_ERROR", message, details)
 
 
@@ -85,6 +89,17 @@ def create_app() -> FastAPI:
         request.state.deploy_id = str(deploy_id)
         response.status_code = 201 if created else 200
         return Created(id=deploy_id)
+
+    @app.get("/deploys", response_model=DeployPage)
+    def list_deploys(request: Request, query: Annotated[ListQuery, Query()]):
+        """List matching deploys by deployment time, newest first. Ties use latest insertion."""
+        duplicates = [
+            {"field": key, "message": "Specify this parameter only once"}
+            for key in request.query_params if len(request.query_params.getlist(key)) > 1
+        ]
+        if duplicates:
+            return error(422, "VALIDATION_ERROR", "Invalid query parameters", duplicates)
+        return request.app.state.store.list_deploys(query)
 
     @app.get("/deploys/{deploy_id}")
     def get(deploy_id: UUID, request: Request):

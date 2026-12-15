@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from threading import Lock
 from uuid import UUID, uuid4
 
-from .models import Deploy
+from .models import Deploy, ListQuery
 
 
 class Conflict(Exception):
@@ -67,3 +67,30 @@ class Store:
         if row is None:
             return None
         return {key: value for key, value in dict(row).items() if value is not None}
+
+    def list_deploys(self, query: ListQuery) -> dict:
+        filters = query.model_dump(
+            include={"service_name", "environment", "status"}, exclude_none=True
+        )
+        where = " AND ".join(f"{column} = :{column}" for column in filters)
+        clause = f" WHERE {where}" if where else ""
+        offset = (query.page - 1) * query.limit
+        # Keep the count and page on the same snapshot of this shared connection.
+        with self.lock:
+            total = self.db.execute("SELECT count(*) FROM deploys" + clause, filters).fetchone()[0]
+            rows = []
+            if offset < total:
+                # UTC seconds sort before fractional seconds once the trailing Z is removed.
+                rows = self.db.execute(f"""
+                    SELECT id, service_name, environment, status, deployed_at, version
+                    FROM deploys{clause}
+                    ORDER BY rtrim(deployed_at, 'Z') DESC, rowid DESC
+                    LIMIT :limit OFFSET :offset
+                """, dict(filters, limit=query.limit, offset=offset)).fetchall()
+        return {
+            "deploys": [dict(row) for row in rows],
+            "pagination": {
+                "page": query.page, "limit": query.limit, "total": total,
+                "total_pages": (total + query.limit - 1) // query.limit,
+            },
+        }

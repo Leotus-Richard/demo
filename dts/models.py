@@ -5,13 +5,23 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import (
-    BaseModel, ConfigDict, Discriminator, EmailStr, Field, Tag,
+    AfterValidator, BaseModel, ConfigDict, Discriminator, EmailStr, Field, Tag,
     field_validator, model_validator,
 )
 from semver import Version
 
 Text = Annotated[str, Field(pattern=r"\S")]
 Environment = Literal["development", "staging", "production"]
+Status = Literal["success", "failure", "pending"]
+
+
+def validate_service(value: str) -> str:
+    if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", value):
+        raise ValueError("Must be kebab-case")
+    return value
+
+
+ServiceName = Annotated[str, AfterValidator(validate_service)]
 
 
 # fromisoformat alone accepts arbitrary separators and rolls excess offset
@@ -25,18 +35,11 @@ TIMESTAMP = re.compile(
 class DeployFields(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    service_name: str
+    service_name: ServiceName
     environment: Environment
     deployed_at: datetime
     version: str
     dedup_id: Text | None = None
-
-    @field_validator("service_name")
-    @classmethod
-    def validate_service(cls, value: str) -> str:
-        if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", value):
-            raise ValueError("Must be kebab-case")
-        return value
 
     @field_validator("version")
     @classmethod
@@ -64,7 +67,7 @@ class DeployFields(BaseModel):
 
 
 class Deploy(DeployFields):
-    status: Literal["success", "failure", "pending"]
+    status: Status
     deployer: Text
     description: Text | None = None
 
@@ -86,7 +89,7 @@ class Actor(BaseModel):
 
 
 class OpsDeploy(DeployFields):
-    service_name: str = Field(alias="service")
+    service_name: ServiceName = Field(alias="service")
     status: Literal["succeeded", "failed", "pending"]
     deployer: Actor
     description: Text
@@ -131,3 +134,41 @@ Webhook = Annotated[
 
 class Created(BaseModel):
     id: UUID
+
+
+class ListQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    service_name: ServiceName | None = None
+    environment: Environment | None = None
+    status: Status | None = None
+    page: int = Field(default=1, ge=1)
+    limit: int = Field(default=10, ge=1, le=100)
+
+    @field_validator("page", "limit", mode="before")
+    @classmethod
+    def integer_text(cls, value):
+        if isinstance(value, str) and not re.fullmatch(r"[0-9]+", value):
+            raise ValueError("Expected a positive integer")
+        return value
+
+
+class DeploySummary(BaseModel):
+    id: UUID
+    service_name: ServiceName
+    environment: Environment
+    status: Status
+    deployed_at: datetime
+    version: str
+
+
+class Pagination(BaseModel):
+    page: int
+    limit: int
+    total: int
+    total_pages: int
+
+
+class DeployPage(BaseModel):
+    deploys: list[DeploySummary]
+    pagination: Pagination
