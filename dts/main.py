@@ -11,7 +11,9 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException
 
-from .models import Created, DeployDetail, DeployPage, ErrorResponse, ListQuery, Webhook
+from .models import (
+    Created, DeployDetail, DeployFilters, DeploymentStats, DeployPage, ErrorResponse, ListQuery, Webhook,
+)
 from .store import Conflict, Store
 
 logger = logging.getLogger("uvicorn.error.dts")
@@ -71,11 +73,21 @@ async def log_request(request: Request, call_next):
     return response
 
 
+def duplicate_query_error(request: Request) -> JSONResponse | None:
+    duplicates = [
+        {"field": key, "message": "Specify this parameter only once"}
+        for key in request.query_params if len(request.query_params.getlist(key)) > 1
+    ]
+    if duplicates:
+        return error(422, "VALIDATION_ERROR", "Invalid query parameters", duplicates)
+    return None
+
+
 def create_app() -> FastAPI:
     app = FastAPI(
         title="Deployment Tracking System",
         description="Local, in-memory deployment history. Restarting the process clears all data.",
-        version="0.2.0",
+        version="0.3.0",
         lifespan=lifespan,
         docs_url=None,
         redoc_url=None,
@@ -117,13 +129,16 @@ def create_app() -> FastAPI:
         Deployment time sorts newest first. Ties use latest insertion. Totals count all
         matches before pagination. Empty pages return 200 with an empty deploys array.
         """
-        duplicates = [
-            {"field": key, "message": "Specify this parameter only once"}
-            for key in request.query_params if len(request.query_params.getlist(key)) > 1
-        ]
-        if duplicates:
-            return error(422, "VALIDATION_ERROR", "Invalid query parameters", duplicates)
+        if invalid := duplicate_query_error(request):
+            return invalid
         return request.app.state.store.list_deploys(query)
+
+    @app.get("/deploys/summary", operation_id="summarizeDeploys", response_model=DeploymentStats)
+    def summarize_deploys(request: Request, query: Annotated[DeployFilters, Query()]):
+        """Count all matching deploys across pages. Pending events are excluded from the rate."""
+        if invalid := duplicate_query_error(request):
+            return invalid
+        return request.app.state.store.summarize(query)
 
     @app.get(
         "/deploys/{deploy_id}", operation_id="getDeploy", summary="Retrieve one deploy by UUID",

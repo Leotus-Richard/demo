@@ -2,9 +2,10 @@
 import sqlite3
 from datetime import UTC, datetime
 from threading import Lock
+from typing import get_args
 from uuid import UUID, uuid4
 
-from .models import Deploy, ListQuery
+from .models import Deploy, DeployFilters, DeploymentStats, Environment, ListQuery, Status
 
 
 class Conflict(Exception):
@@ -68,12 +69,38 @@ class Store:
             return None
         return {key: value for key, value in dict(row).items() if value is not None}
 
-    def list_deploys(self, query: ListQuery) -> dict:
+    @staticmethod
+    def _filters(query: DeployFilters) -> tuple[str, dict]:
         filters = query.model_dump(
             include={"service_name", "environment", "status"}, exclude_none=True
         )
         where = " AND ".join(f"{column} = :{column}" for column in filters)
-        clause = f" WHERE {where}" if where else ""
+        return (f" WHERE {where}" if where else ""), filters
+
+    def summarize(self, query: DeployFilters) -> DeploymentStats:
+        clause, filters = self._filters(query)
+        with self.lock:
+            rows = self.db.execute(f"""
+                SELECT status, environment, count(*) AS count
+                FROM deploys{clause}
+                GROUP BY status, environment
+            """, filters).fetchall()
+
+        statuses = dict.fromkeys(get_args(Status), 0)
+        environments = dict.fromkeys(get_args(Environment), 0)
+        for row in rows:
+            statuses[row["status"]] += row["count"]
+            environments[row["environment"]] += row["count"]
+        completed = statuses["success"] + statuses["failure"]
+        return DeploymentStats(
+            total=sum(statuses.values()),
+            by_status=statuses,
+            by_environment=environments,
+            success_rate_percent=round(100 * statuses["success"] / completed, 2) if completed else None,
+        )
+
+    def list_deploys(self, query: ListQuery) -> dict:
+        clause, filters = self._filters(query)
         offset = (query.page - 1) * query.limit
         # Keep the count and page on the same snapshot of this shared connection.
         with self.lock:

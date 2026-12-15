@@ -154,12 +154,15 @@ class Created(BaseModel):
     id: UUID
 
 
-class ListQuery(BaseModel):
+class DeployFilters(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     service_name: ServiceName | None = None
     environment: Environment | None = None
     status: Status | None = None
+
+
+class ListQuery(DeployFilters):
     page: int = Field(default=1, ge=1)
     limit: int = Field(default=10, ge=1, le=100)
 
@@ -212,3 +215,12 @@ class ApiError(BaseModel):
 
 class ErrorResponse(BaseModel):
     error: ApiError
+
+
+class DeploymentStats(BaseModel):
+    total: int
+    by_status: dict[Status, int]
+    by_environment: dict[Environment, int]
+    success_rate_percent: float | None = Field(
+        description="Percentage of completed deploys that succeeded, null if none completed."
+    )
