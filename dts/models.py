@@ -8,6 +8,7 @@ from pydantic import (
     AfterValidator, BaseModel, ConfigDict, Discriminator, EmailStr, Field, Tag,
     field_validator, model_validator,
 )
+from pydantic.json_schema import WithJsonSchema
 from semver import Version
 
 Text = Annotated[str, Field(pattern=r"\S")]
@@ -21,7 +22,11 @@ def validate_service(value: str) -> str:
     return value
 
 
-ServiceName = Annotated[str, AfterValidator(validate_service)]
+ServiceName = Annotated[
+    str, AfterValidator(validate_service), Field(description="Lowercase kebab-case service name")
+]
+# Optional webhook fields can be omitted, but explicitly sending null is invalid.
+OmittableText = Annotated[Text | None, WithJsonSchema({"type": "string", "pattern": r"\S"})]
 
 
 # fromisoformat alone accepts arbitrary separators and rolls excess offset
@@ -38,8 +43,8 @@ class DeployFields(BaseModel):
     service_name: ServiceName
     environment: Environment
     deployed_at: datetime
-    version: str
-    dedup_id: Text | None = None
+    version: str = Field(description="SemVer with an optional leading v", examples=["v1.2.3"])
+    dedup_id: OmittableText = None
 
     @field_validator("version")
     @classmethod
@@ -69,14 +74,21 @@ class DeployFields(BaseModel):
 class Deploy(DeployFields):
     status: Status
     deployer: Text
-    description: Text | None = None
+    description: OmittableText = None
 
     def normalized(self) -> "Deploy":
         return self
 
 
 class Actor(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    """Supply a name or email. The name takes priority when both are present."""
+
+    model_config = ConfigDict(extra="forbid", json_schema_extra={
+        "anyOf": [
+            {"required": [field], "properties": {field: {"type": "string"}}}
+            for field in ("name", "email")
+        ]
+    })
     name: Text | None = None
     email: EmailStr | None = None
     id: Text | None = None
@@ -89,7 +101,9 @@ class Actor(BaseModel):
 
 
 class OpsDeploy(DeployFields):
-    service_name: ServiceName = Field(alias="service")
+    service_name: ServiceName = Field(
+        alias="service", description="Lowercase service alias. Underscores map to hyphens."
+    )
     status: Literal["succeeded", "failed", "pending"]
     deployer: Actor
     description: Text
@@ -99,12 +113,16 @@ class OpsDeploy(DeployFields):
     def normalize_alias(cls, value):
         return value.replace("_", "-") if isinstance(value, str) else value
 
-    @field_validator("environment", mode="before")
+    @field_validator("environment", mode="before", json_schema_input_type=Annotated[
+        str, Field(description="Development, staging or production, case insensitive")
+    ])
     @classmethod
     def normalize_environment(cls, value):
         return value.lower() if isinstance(value, str) else value
 
-    @field_validator("deployed_at", mode="before")
+    @field_validator("deployed_at", mode="before", json_schema_input_type=Annotated[
+        str, Field(description="ISO 8601 with offset, or YYYY-MM-DD HH:MM:SS in UTC")
+    ])
     @classmethod
     def allow_utc_time(cls, value):
         if isinstance(value, str) and re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", value):
@@ -172,3 +190,25 @@ class Pagination(BaseModel):
 class DeployPage(BaseModel):
     deploys: list[DeploySummary]
     pagination: Pagination
+
+
+class DeployDetail(DeploySummary):
+    created_at: datetime
+    deployer: str
+    description: OmittableText = None
+    dedup_id: OmittableText = None
+
+
+class FieldError(BaseModel):
+    field: str
+    message: str
+
+
+class ApiError(BaseModel):
+    code: str
+    message: str
+    details: list[FieldError]
+
+
+class ErrorResponse(BaseModel):
+    error: ApiError

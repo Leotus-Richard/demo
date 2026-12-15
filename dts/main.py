@@ -11,7 +11,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException
 
-from .models import Created, DeployPage, ListQuery, Webhook
+from .models import Created, DeployDetail, DeployPage, ErrorResponse, ListQuery, Webhook
 from .store import Conflict, Store
 
 logger = logging.getLogger("uvicorn.error.dts")
@@ -72,7 +72,18 @@ async def log_request(request: Request, call_next):
 
 
 def create_app() -> FastAPI:
-    app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(
+        title="Deployment Tracking System",
+        description="Local, in-memory deployment history. Restarting the process clears all data.",
+        version="0.2.0",
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        responses={
+            422: {"model": ErrorResponse, "description": "Invalid payload, query or path"},
+            500: {"model": ErrorResponse, "description": "Internal error"},
+        },
+    )
     app.middleware("http")(log_request)
     app.add_exception_handler(RequestValidationError, validation_error)
 
@@ -80,8 +91,17 @@ def create_app() -> FastAPI:
     async def http_error(request: Request, exc: HTTPException):
         return error(exc.status_code, "HTTP_ERROR", exc.detail)
 
-    @app.post("/deploys", status_code=201, response_model=Created)
+    @app.post(
+        "/deploys", operation_id="createDeploy", summary="Record a deploy",
+        status_code=201, response_model=Created,
+        responses={
+            200: {"model": Created, "description": "Equivalent retry of an existing dedup_id"},
+            400: {"model": ErrorResponse, "description": "Malformed JSON"},
+            409: {"model": ErrorResponse, "description": "Same dedup_id with different content"},
+        },
+    )
     def create(payload: Webhook, request: Request, response: Response) -> Created | JSONResponse:
+        """Send either webhook format. Without dedup_id, each request creates a new record."""
         try:
             deploy_id, created = request.app.state.store.create(payload.normalized())
         except Conflict:
@@ -90,9 +110,13 @@ def create_app() -> FastAPI:
         response.status_code = 201 if created else 200
         return Created(id=deploy_id)
 
-    @app.get("/deploys", response_model=DeployPage)
+    @app.get("/deploys", operation_id="listDeploys", response_model=DeployPage)
     def list_deploys(request: Request, query: Annotated[ListQuery, Query()]):
-        """List matching deploys by deployment time, newest first. Ties use latest insertion."""
+        """Combine exact filters with AND and use each parameter once.
+
+        Deployment time sorts newest first. Ties use latest insertion. Totals count all
+        matches before pagination. Empty pages return 200 with an empty deploys array.
+        """
         duplicates = [
             {"field": key, "message": "Specify this parameter only once"}
             for key in request.query_params if len(request.query_params.getlist(key)) > 1
@@ -101,7 +125,11 @@ def create_app() -> FastAPI:
             return error(422, "VALIDATION_ERROR", "Invalid query parameters", duplicates)
         return request.app.state.store.list_deploys(query)
 
-    @app.get("/deploys/{deploy_id}")
+    @app.get(
+        "/deploys/{deploy_id}", operation_id="getDeploy", summary="Retrieve one deploy by UUID",
+        response_model=DeployDetail, response_model_exclude_none=True,
+        responses={404: {"model": ErrorResponse, "description": "Deploy not found"}},
+    )
     def get(deploy_id: UUID, request: Request):
         request.state.deploy_id = str(deploy_id)
         record = request.app.state.store.get(deploy_id)
